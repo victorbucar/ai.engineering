@@ -59,6 +59,17 @@ def add(a: int, b: int) -> dict[str, int]:
 def delete_user(user_id: int) -> dict[str, Any]:
     return {"deleted": user_id, "note": "simulated"}
 
+@server.tool(
+    "subtract",
+    "subtract two integers and return the subtraction.",
+    {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+    },
+)
+def subtract(a: int, b: int) -> dict[str, int]:
+    return {"subtract": a - b}
 
 # ---- resources --------------------------------------------------------------
 
