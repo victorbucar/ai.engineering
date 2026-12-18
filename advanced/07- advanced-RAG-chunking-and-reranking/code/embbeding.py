@@ -1,14 +1,21 @@
 import math
 from collections import Counter
 
+from text_analysis import tokenize
+
+
 def chunk_text(text, chunk_size=200, overlap=50):
+    if chunk_size <= 0 or not 0 <= overlap < chunk_size:
+        # overlap >= chunk_size would never advance `start` -> infinite loop.
+        raise ValueError("need chunk_size > 0 and 0 <= overlap < chunk_size")
     words = text.split()
     chunks = []
     start = 0
     while start < len(words):
         end = start + chunk_size
-        chunk = " ".join(words[start:end])
-        chunks.append(chunk)
+        chunks.append(" ".join(words[start:end]))
+        if end >= len(words):
+            break  # don't emit a tail chunk that is only overlap
         start += chunk_size - overlap
     return chunks
 
@@ -16,12 +23,12 @@ def chunk_text(text, chunk_size=200, overlap=50):
 def build_vocabulary(documents):
     vocab = set()
     for doc in documents:
-        vocab.update(doc.lower().split())
+        vocab.update(tokenize(doc))
     return sorted(vocab)
 
 
 def compute_tf(text, vocab):
-    words = text.lower().split()
+    words = tokenize(text)
     count = Counter(words)
     total = len(words)
     if total == 0:
@@ -31,11 +38,10 @@ def compute_tf(text, vocab):
 
 def compute_idf(documents, vocab):
     n = len(documents)
-    idf = []
-    for word in vocab:
-        doc_count = sum(1 for doc in documents if word in doc.lower().split())
-        idf.append(math.log((n + 1) / (doc_count + 1)) + 1)
-    return idf
+    doc_freq = Counter()
+    for doc in documents:
+        doc_freq.update(set(tokenize(doc)))
+    return [math.log((n + 1) / (doc_freq[word] + 1)) + 1 for word in vocab]
 
 
 def tfidf_embed(text, vocab, idf):

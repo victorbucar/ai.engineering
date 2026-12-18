@@ -24,3 +24,23 @@ def create_parent_child_chunks(text, parent_size=200, child_size=50):
         start += parent_size
 
     return parents, children, child_to_parent
+
+
+def create_parent_child_chunks_per_document(documents, sources, parent_size=200, child_size=50):
+    """Chunk each document on its own so no parent spans two documents.
+
+    Returns parents, children, child_to_parent and parent_sources, where
+    parent_sources[i] is the source name of parents[i].
+    """
+    parents, children, child_to_parent, parent_sources = [], [], {}, []
+    for doc, source in zip(documents, sources):
+        doc_parents, doc_children, doc_map = create_parent_child_chunks(
+            doc, parent_size=parent_size, child_size=child_size
+        )
+        parent_offset, child_offset = len(parents), len(children)
+        parents.extend(doc_parents)
+        children.extend(doc_children)
+        parent_sources.extend([source] * len(doc_parents))
+        for child_idx, parent_idx in doc_map.items():
+            child_to_parent[child_offset + child_idx] = parent_offset + parent_idx
+    return parents, children, child_to_parent, parent_sources

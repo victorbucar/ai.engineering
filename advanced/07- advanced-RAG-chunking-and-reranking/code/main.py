@@ -3,7 +3,7 @@ from embbeding import chunk_text, build_vocabulary, compute_idf, tfidf_embed, ve
 from faithfulness_eval import evaluate_faithfulness
 from hybrid_search_pipeline import hybrid_search
 from hyde import hyde_search
-from parent_child_chunking import create_parent_child_chunks
+from parent_child_chunking import create_parent_child_chunks_per_document
 from reciprocal_rank_fusion import reciprocal_rank_fusion
 from reranker import rerank, rerank_with_cross_encoder
 from sample_documents import SAMPLE_DOCUMENTS, SOURCE_NAMES
@@ -131,12 +131,13 @@ if __name__ == "__main__":
     print("STEP 6: Parent-Child Chunking")
     print("=" * 65)
 
-    full_text = " ".join(SAMPLE_DOCUMENTS)
-    parents, children, child_to_parent = create_parent_child_chunks(
-        full_text, parent_size=100, child_size=25
+    # Chunk per document: joining all documents first would let one parent
+    # span the end of one document and the start of the next.
+    parents, children, child_to_parent, parent_sources = create_parent_child_chunks_per_document(
+        SAMPLE_DOCUMENTS, SOURCE_NAMES, parent_size=100, child_size=25
     )
 
-    print(f"  Total words: {len(full_text.split())}")
+    print(f"  Total words: {sum(len(d.split()) for d in SAMPLE_DOCUMENTS)}")
     print(f"  Parent chunks: {len(parents)} (100 words each)")
     print(f"  Child chunks: {len(children)} (25 words each)")
     print(f"  Ratio: {len(children)/len(parents):.1f} children per parent")
@@ -155,7 +156,7 @@ if __name__ == "__main__":
         parent_idx = child_to_parent[idx]
         print(f"    Child #{idx} (score={score:.4f}):")
         print(f"      Child text: {children[idx][:80]}...")
-        print(f"      Parent #{parent_idx}: {parents[parent_idx][:80]}...")
+        print(f"      Parent #{parent_idx} [{parent_sources[parent_idx]}]: {parents[parent_idx][:80]}...")
 
     print("\n" + "=" * 65)
     print("STEP 7: Faithfulness Evaluation")
