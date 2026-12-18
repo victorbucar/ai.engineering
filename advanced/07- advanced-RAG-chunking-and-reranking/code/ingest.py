@@ -2,12 +2,17 @@
 
 Stages, in order:
 
-    load -> clean -> structure (headings / paragraphs / tables / code)
-         -> dedupe (exact + MinHash near-duplicate)
-         -> chunk (sentence-aware, sized in the embedding model's tokens)
-         -> enrich (contextual header, metadata, PII redaction, injection flag)
+    load (txt/md/html, PDF per page via pypdf)
+         -> clean (PDF: per page, repeated headers/footers removed)
+         -> structure (headings / paragraphs / tables / code)
+         -> dedupe documents (exact + MinHash near-duplicate)
+         -> chunk (sentence-aware, sized in the embedding model's tokens, page numbers)
+         -> dedupe chunks across documents (one shared copy, many owners)
+         -> enrich (contextual header, optional LLM context, metadata, PII, injection flag)
          -> quality checks -> embed (batched, retried, cached)
          -> atomic swap into BM25 + vector indexes (shared stable chunk ids)
+
+Design decisions: docs/adr/0001-pdf-pages-claude-contextualizer-cross-doc-dedup.md
 
 What makes it "production-style" compared with `chunk_text()`:
   * stable ids: chunks are keyed by id, never by list position
@@ -31,7 +36,8 @@ import math
 import random
 import re
 import time
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -59,6 +65,14 @@ class Document:
     # Copied onto every chunk; used for filtering. Special key:
     # "allowed_groups": list of groups that may read it (missing/empty = public).
     metadata: dict = field(default_factory=dict)
+    # Per-page text (PDFs). When set, pages are cleaned separately so repeated
+    # headers/footers can be removed and chunks get page numbers.
+    pages: list = None
+
+
+# Chunk-level metadata keys. Everything else in Chunk.metadata comes from the
+# owning document and is re-derived from the owner's DocRecord when needed.
+CHUNK_METADATA_KEYS = ("pii_redactions", "injection_suspect", "page_start", "page_end")
 
 
 @dataclass
@@ -74,6 +88,7 @@ class Chunk:
     char_end: int
     token_count: int            # tokens of embed_text, in the embedding model's tokenizer
     metadata: dict
+    context: str = ""           # contextualizer output (contextual retrieval), part of embed_text
 
 
 @dataclass
@@ -148,26 +163,40 @@ def html_to_text(html_str):
 def load_file(path, metadata=None):
     path = Path(path)
     suffix = path.suffix.lower()
-    title = ""
+    title, pages = "", None
     if suffix in (".txt", ".md"):
         text = path.read_text(encoding="utf-8", errors="replace")
     elif suffix in (".html", ".htm"):
         title, text = html_to_text(path.read_text(encoding="utf-8", errors="replace"))
     elif suffix == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError as e:
-            raise RuntimeError("PDF support needs `pip install pypdf`") from e
-        # Scanned PDFs have no text layer and come back empty: they then fail the
-        # "no content" check and land in the dead-letter list (they need OCR).
-        text = "\n\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
+        title, pages = load_pdf_pages(path)
+        text = "\n\n".join(pages)
     else:
         raise ValueError(f"unsupported file type: {suffix}")
     meta = {"doc_type": suffix.lstrip("."),
             "source_mtime": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()}
     meta.update(metadata or {})
     return Document(doc_id=path.resolve().as_posix(), text=text, title=title or path.stem,
-                    source_uri=path.resolve().as_uri(), metadata=meta)
+                    source_uri=path.resolve().as_uri(), metadata=meta, pages=pages)
+
+
+def load_pdf_pages(path):
+    """Returns (title, [page_text, ...]) using pypdf's text layer.
+
+    Scanned pages have no text layer and come back empty: the pipeline reports
+    them, and a document with no text at all fails as "needs OCR".
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError as e:
+        raise RuntimeError("PDF support needs `pip install pypdf`") from e
+    reader = PdfReader(path)
+    if reader.is_encrypted and not reader.decrypt(""):
+        raise ValueError("encrypted PDF: a password is required")
+    title = ""
+    if reader.metadata and reader.metadata.title:
+        title = str(reader.metadata.title).strip()
+    return title, [page.extract_text() or "" for page in reader.pages]
 
 
 def load_directory(root, suffixes=(".txt", ".md", ".html", ".htm", ".pdf")):
@@ -198,8 +227,66 @@ def clean_text(text):
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def clean_pages(pages, edge_lines=2, min_share=0.5, min_pages=3):
+    """Clean PDF pages one by one and drop repeated headers/footers.
+
+    A line counts as a header/footer when it sits among the first or last
+    `edge_lines` lines of at least `min_share` of the pages that have text
+    (and at least `min_pages` such pages). Digits are normalized so
+    "Page 3 of 9" matches "Page 4 of 9".
+
+    Returns (text, page_starts, empty_pages, removed_lines): page_starts[i] is
+    the offset in `text` where page i+1 begins; empty_pages are 1-based.
+    """
+    cleaned = [clean_text(page) for page in pages]
+
+    def norm(line):
+        return re.sub(r"\d+", "#", line.lower()).strip()
+
+    def edge_indices(lines):
+        idx = [i for i, line in enumerate(lines) if line.strip()]
+        return set(idx[:edge_lines] + idx[-edge_lines:])
+
+    split = [page.split("\n") for page in cleaned]
+    text_pages = [lines for lines, page in zip(split, cleaned) if page]
+    counts = Counter()
+    for lines in text_pages:
+        counts.update({norm(lines[i]) for i in edge_indices(lines)})
+    repeated = set()
+    if len(text_pages) >= min_pages:
+        threshold = max(2, math.ceil(min_share * len(text_pages)))
+        repeated = {line for line, n in counts.items() if line and n >= threshold}
+
+    removed, final_pages = set(), []
+    for lines in split:
+        edges = edge_indices(lines)
+        kept = []
+        for i, line in enumerate(lines):
+            if i in edges and norm(line) in repeated:
+                removed.add(line)
+            else:
+                kept.append(line)
+        final_pages.append(re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip())
+
+    page_starts, offset = [], 0
+    for page in final_pages:
+        page_starts.append(offset)
+        offset += len(page) + 2          # the "\n\n" join below
+    empty_pages = [i + 1 for i, page in enumerate(final_pages) if not tokenize(page)]
+    return "\n\n".join(final_pages), page_starts, empty_pages, sorted(removed)
+
+
 def content_hash(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def dedup_key(text):
+    """Normalized chunk text used to find duplicate chunks (within and across documents)."""
+    return " ".join(tokenize(text))
+
+
+def build_embed_text(header, context, text):
+    return f"{header}\n{context}\n{text}" if context else f"{header}\n{text}"
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +495,9 @@ def _join_units(units):
     return text
 
 
-def chunk_document(doc, cleaned, doc_hash, count_tokens, cfg, contextualizer=None):
+def chunk_document(doc, cleaned, doc_hash, count_tokens, cfg):
+    """Chunks get a header-only embed_text; the pipeline adds contexts afterwards,
+    so cross-document duplicates never cost a contextualizer call."""
     blocks = parse_blocks(cleaned)
     title = doc.title or next((b.text for b in blocks if b.kind == "heading" and b.level == 1), doc.doc_id)
 
@@ -435,8 +524,7 @@ def chunk_document(doc, cleaned, doc_hash, count_tokens, cfg, contextualizer=Non
         for group in _pack(section_units, budget, cfg, count_tokens):
             text = _join_units(group)
             text, pii_count = redact_pii(text)
-            context = contextualizer(doc, text) if contextualizer else ""
-            embed_text = f"{header}\n{context + chr(10) if context else ''}{text}"
+            embed_text = build_embed_text(header, "", text)
             position = len(chunks)
             chunks.append(Chunk(
                 chunk_id=content_hash(f"{doc.doc_id}\x00{position}\x00{text}")[:16],
@@ -457,7 +545,7 @@ def chunk_document(doc, cleaned, doc_hash, count_tokens, cfg, contextualizer=Non
     # Repeated boilerplate inside one document (e.g. a disclaimer on every page).
     seen, unique = set(), []
     for chunk in chunks:
-        key = " ".join(tokenize(chunk.text))
+        key = dedup_key(chunk.text)
         if key and key not in seen:
             seen.add(key)
             unique.append(chunk)
@@ -652,10 +740,14 @@ class IngestReport:
     deleted: list = field(default_factory=list)
     skipped: list = field(default_factory=list)      # (doc_id, reason)
     failed: list = field(default_factory=list)       # dead letter: (doc_id, error)
-    warnings: list = field(default_factory=list)     # (chunk_id, message)
+    warnings: list = field(default_factory=list)     # (chunk_id or doc_id, message)
     chunks_written: int = 0
+    chunks_shared: int = 0                           # duplicates of a chunk another document owns
     chunks_embedded: int = 0
     embeddings_from_cache: int = 0
+    contexts_generated: int = 0
+    contexts_reused: int = 0
+    llm_usage: dict = field(default_factory=dict)    # contextualizer token usage for this run
     chunk_tokens: list = field(default_factory=list)
     seconds: float = 0.0
 
@@ -663,9 +755,13 @@ class IngestReport:
         lines = [
             f"added={len(self.added)} updated={len(self.updated)} unchanged={len(self.unchanged)} "
             f"deleted={len(self.deleted)} skipped={len(self.skipped)} failed={len(self.failed)}",
-            f"chunks written={self.chunks_written} embedded={self.chunks_embedded} "
+            f"chunks written={self.chunks_written} shared={self.chunks_shared} embedded={self.chunks_embedded} "
             f"from cache={self.embeddings_from_cache}  ({self.seconds:.2f}s)",
         ]
+        if self.contexts_generated or self.contexts_reused:
+            lines.append(f"contexts generated={self.contexts_generated} reused={self.contexts_reused}")
+        if self.llm_usage:
+            lines.append("llm usage: " + " ".join(f"{k}={v}" for k, v in self.llm_usage.items()))
         if self.chunk_tokens:
             t = self.chunk_tokens
             lines.append(f"chunk tokens min={min(t)} mean={sum(t) / len(t):.0f} max={max(t)}")
@@ -681,7 +777,7 @@ class EmbeddingModelMismatch(Exception):
 
 class IngestionPipeline:
     def __init__(self, embedder, config=None, contextualizer=None, near_dup_threshold=0.85,
-                 batch_size=32, max_retries=3, retry_backoff=0.5):
+                 batch_size=32, max_retries=3, retry_backoff=0.5, refresh_contexts=False):
         self.embedder = embedder
         self.config = config or ChunkingConfig()
         if self.config.max_tokens > embedder.max_tokens:
@@ -689,12 +785,17 @@ class IngestionPipeline:
             raise ValueError(f"max_tokens={self.config.max_tokens} exceeds {embedder.name} "
                              f"limit of {embedder.max_tokens} tokens")
         self.count_tokens = embedder.count_tokens
-        self.contextualizer = contextualizer   # e.g. an LLM call: (doc, chunk_text) -> 1-2 sentence context
+        # (title, document_text, chunk_text) -> 1-2 sentence context, e.g. ClaudeContextualizer
+        self.contextualizer = contextualizer
+        # False: an edited document reuses the stored context of every chunk whose text didn't change.
+        self.refresh_contexts = refresh_contexts
         self.near_dup_threshold = near_dup_threshold
         self.batch_size, self.max_retries, self.retry_backoff = batch_size, max_retries, retry_backoff
 
         self.docs = {}                 # doc_id -> DocRecord
         self.chunks = {}               # chunk_id -> Chunk
+        self.chunk_owners = {}         # chunk_id -> set of doc_ids that contain this chunk
+        self.text_index = {}           # dedup_key(chunk.text) -> chunk_id (cross-document dedup)
         self.hash_to_doc = {}          # doc_hash -> doc_id (exact duplicates)
         self.bm25 = IncrementalBM25()
         self.vectors = VectorIndex()
@@ -707,6 +808,7 @@ class IngestionPipeline:
     def ingest(self, documents):
         """Upsert every document. One bad document never stops the batch."""
         report, started = IngestReport(), time.perf_counter()
+        usage_before = dict(getattr(self.contextualizer, "usage", {}))
         for doc in documents:
             try:
                 self._upsert(doc, report)
@@ -714,6 +816,9 @@ class IngestionPipeline:
                 log.error("ingestion failed for %s: %s", doc.doc_id, e,
                           exc_info=log.isEnabledFor(logging.DEBUG))
                 report.failed.append((doc.doc_id, f"{type(e).__name__}: {e}"))
+        usage_after = getattr(self.contextualizer, "usage", {})
+        if usage_after:
+            report.llm_usage = {k: v - usage_before.get(k, 0) for k, v in usage_after.items()}
         report.seconds = time.perf_counter() - started
         return report
 
@@ -729,17 +834,35 @@ class IngestionPipeline:
         return report
 
     def delete(self, doc_id):
+        """Reference-counted: a chunk shared with other documents stays indexed
+        until its last owner is deleted."""
         record = self.docs.pop(doc_id, None)
         if record is None:
             return False
         for chunk_id in record.chunk_ids:
-            self.chunks.pop(chunk_id, None)
+            owners = self.chunk_owners.get(chunk_id)
+            if owners is None:
+                continue
+            owners.discard(doc_id)
+            if owners:
+                chunk = self.chunks[chunk_id]
+                if chunk.doc_id == doc_id:
+                    self._reassign(chunk, min(owners))
+                continue
+            del self.chunk_owners[chunk_id]
+            chunk = self.chunks.pop(chunk_id, None)
+            if chunk and self.text_index.get(dedup_key(chunk.text)) == chunk_id:
+                del self.text_index[dedup_key(chunk.text)]
             self.bm25.remove(chunk_id)
             self.vectors.remove(chunk_id)
         self.lsh.remove(doc_id, record.minhash)
         if self.hash_to_doc.get(record.doc_hash) == doc_id:
             del self.hash_to_doc[record.doc_hash]
         return True
+
+    def owners(self, chunk_id):
+        """Documents that contain this chunk (more than one for shared boilerplate)."""
+        return sorted(self.chunk_owners.get(chunk_id, ()))
 
     def search(self, query, top_k=5, filters=None, user_groups=None, include_flagged=False, candidates=30):
         """Hybrid (vector + BM25, fused with RRF) search over permitted chunks.
@@ -759,6 +882,7 @@ class IngestionPipeline:
 
     def stats(self):
         return {"documents": len(self.docs), "chunks": len(self.chunks),
+                "shared_chunks": sum(len(o) > 1 for o in self.chunk_owners.values()),
                 "bm25_entries": len(self.bm25), "vectors": len(self.vectors),
                 "embedding_model": self.embedder.name}
 
@@ -786,9 +910,12 @@ class IngestionPipeline:
             self.docs[record.doc_id] = record
             self.hash_to_doc[record.doc_hash] = record.doc_id
             self.lsh.add(record.doc_id, record.minhash)
+            for chunk_id in record.chunk_ids:
+                self.chunk_owners.setdefault(chunk_id, set()).add(record.doc_id)
         for c in data["chunks"]:
-            chunk = Chunk(**c)
+            chunk = Chunk(**c)   # indexes saved before `context` existed load with context=""
             self.chunks[chunk.chunk_id] = chunk
+            self.text_index[dedup_key(chunk.text)] = chunk.chunk_id
             self.bm25.add(chunk.chunk_id, chunk.embed_text)
         for key, vector in data["vectors"].items():
             self.vectors.add(key, vector)
@@ -796,7 +923,10 @@ class IngestionPipeline:
     # -- internals ----------------------------------------------------------
 
     def _upsert(self, doc, report):
-        cleaned = clean_text(doc.text)
+        if doc.pages is not None:
+            cleaned, page_starts, empty_pages, removed_lines = clean_pages(doc.pages)
+        else:
+            cleaned, page_starts, empty_pages, removed_lines = clean_text(doc.text), None, [], []
         if not tokenize(cleaned):
             raise ValueError("no extractable text (empty file, or a scanned PDF that needs OCR)")
         doc_hash = content_hash(cleaned)
@@ -818,25 +948,51 @@ class IngestionPipeline:
                 report.skipped.append((doc.doc_id, f"near-duplicate of {candidate} (~{similarity:.0%} similar)"))
                 return
 
-        chunks = chunk_document(doc, cleaned, doc_hash, self.count_tokens, self.config, self.contextualizer)
+        chunks = chunk_document(doc, cleaned, doc_hash, self.count_tokens, self.config)
         if not chunks:
             raise ValueError("document produced no chunks (headings only?)")
+        if page_starts:
+            for chunk in chunks:
+                chunk.metadata["page_start"] = bisect_right(page_starts, chunk.char_start)
+                chunk.metadata["page_end"] = bisect_right(page_starts, max(chunk.char_start, chunk.char_end - 1))
+        if empty_pages:
+            report.warnings.append((doc.doc_id, f"pages {empty_pages} have no text layer (need OCR)"))
+        if removed_lines:
+            report.warnings.append((doc.doc_id, f"removed repeated header/footer lines: {removed_lines}"))
+
+        # Cross-document dedup: a chunk another document already owns is shared,
+        # not stored, contextualized or embedded again.
+        ids_in_order, new_chunks, shared_ids = [], [], []
         for chunk in chunks:
+            owner_id = self.text_index.get(dedup_key(chunk.text))
+            if owner_id and self.chunk_owners.get(owner_id, set()) - {doc.doc_id}:
+                shared_ids.append(owner_id)
+                ids_in_order.append(owner_id)
+            else:
+                new_chunks.append(chunk)
+                ids_in_order.append(chunk.chunk_id)
+
+        self._add_contexts(doc, existing, cleaned, chunks[0].metadata["title"], new_chunks, report)
+        for chunk in new_chunks:
             report.warnings.extend((chunk.chunk_id, w) for w in self._quality_issues(chunk))
 
-        # Compute everything (embeddings included) BEFORE touching the indexes:
-        # if embedding fails, the previous version of the document stays searchable.
-        vectors, embedded, cached = self._embed([c.embed_text for c in chunks])
+        # Compute everything (contexts and embeddings included) BEFORE touching the
+        # indexes: if anything fails, the previous version of the document stays searchable.
+        vectors, embedded, cached = self._embed([c.embed_text for c in new_chunks])
 
         if existing:
             self.delete(doc.doc_id)
-        for chunk, vector in zip(chunks, vectors):
+        for chunk, vector in zip(new_chunks, vectors):
             self.chunks[chunk.chunk_id] = chunk
+            self.chunk_owners[chunk.chunk_id] = {doc.doc_id}
+            self.text_index[dedup_key(chunk.text)] = chunk.chunk_id
             self.bm25.add(chunk.chunk_id, chunk.embed_text)
             self.vectors.add(chunk.chunk_id, vector)
+        for chunk_id in shared_ids:
+            self.chunk_owners[chunk_id].add(doc.doc_id)
         self.docs[doc.doc_id] = DocRecord(
             doc_id=doc.doc_id, doc_hash=doc_hash, title=chunks[0].metadata["title"],
-            source_uri=doc.source_uri, metadata=dict(doc.metadata), chunk_ids=[c.chunk_id for c in chunks],
+            source_uri=doc.source_uri, metadata=dict(doc.metadata), chunk_ids=ids_in_order,
             embedding_model=self.embedder.name, minhash=signature,
             version=existing.version + 1 if existing else 1,
             ingested_at=datetime.now(timezone.utc).isoformat(),
@@ -845,10 +1001,43 @@ class IngestionPipeline:
         self.lsh.add(doc.doc_id, signature)
 
         (report.updated if existing else report.added).append(doc.doc_id)
-        report.chunks_written += len(chunks)
+        report.chunks_written += len(new_chunks)
+        report.chunks_shared += len(shared_ids)
         report.chunks_embedded += embedded
         report.embeddings_from_cache += cached
-        report.chunk_tokens.extend(c.token_count for c in chunks)
+        report.chunk_tokens.extend(c.token_count for c in new_chunks)
+
+    def _add_contexts(self, doc, existing, cleaned, title, new_chunks, report):
+        """Contextual retrieval for new chunks only. An edited document reuses the
+        stored context of every chunk whose text is unchanged."""
+        if not self.contextualizer or not new_chunks:
+            return
+        previous = {}
+        if existing and not self.refresh_contexts:
+            for chunk_id in existing.chunk_ids:
+                old = self.chunks.get(chunk_id)
+                if old and old.context:
+                    previous[dedup_key(old.text)] = old.context
+        for chunk in new_chunks:
+            reused = previous.get(dedup_key(chunk.text))
+            if reused:
+                chunk.context = reused
+                report.contexts_reused += 1
+            else:
+                chunk.context = self.contextualizer(title, cleaned, chunk.text)
+                report.contexts_generated += 1
+                if not chunk.context:
+                    report.warnings.append((chunk.chunk_id, "contextualizer returned no context (refusal or empty)"))
+            chunk.embed_text = build_embed_text(chunk.section, chunk.context, chunk.text)
+            chunk.token_count = self.count_tokens(chunk.embed_text)
+
+    def _reassign(self, chunk, new_owner_id):
+        """The chunk's primary document was deleted but other owners remain."""
+        record = self.docs[new_owner_id]
+        chunk_level = {k: chunk.metadata[k] for k in CHUNK_METADATA_KEYS if k in chunk.metadata}
+        chunk.doc_id, chunk.doc_hash = record.doc_id, record.doc_hash
+        chunk.metadata = {**record.metadata, "title": record.title, "source_uri": record.source_uri,
+                          **chunk_level}
 
     def _quality_issues(self, chunk):
         issues = []
@@ -887,11 +1076,23 @@ class IngestionPipeline:
                 log.warning("embedding batch failed (attempt %d), retrying in %.2fs", attempt + 1, delay)
                 time.sleep(delay)
 
-    @staticmethod
-    def _visible(chunk, filters, user_groups, include_flagged):
-        meta = chunk.metadata
-        if meta.get("injection_suspect") and not include_flagged:
+    def _visible(self, chunk, filters, user_groups, include_flagged):
+        """Visible if ANY owning document allows it: shared boilerplate stays
+        readable through a public document even if a restricted one also has it."""
+        if chunk.metadata.get("injection_suspect") and not include_flagged:
             return False
+        chunk_level = {k: chunk.metadata[k] for k in CHUNK_METADATA_KEYS if k in chunk.metadata}
+        for owner_id in self.chunk_owners.get(chunk.chunk_id, (chunk.doc_id,)):
+            record = self.docs.get(owner_id)
+            if record is None:
+                continue
+            meta = {**record.metadata, "title": record.title, **chunk_level}
+            if self._passes(meta, filters, user_groups):
+                return True
+        return False
+
+    @staticmethod
+    def _passes(meta, filters, user_groups):
         allowed_groups = meta.get("allowed_groups")
         if allowed_groups and not set(allowed_groups) & set(user_groups or ()):
             return False
@@ -913,11 +1114,14 @@ def evaluate_recall_by_doc(pipeline, labeled_queries, k=5, **search_kwargs):
     """Recall@k with relevance labelled by doc_id, not chunk index.
 
     Chunk indices change every time chunking settings change, which silently
-    invalidates a test set; doc_ids don't. Returns (mean_recall, per_query).
+    invalidates a test set; doc_ids don't. A shared chunk counts for every
+    document that contains it. Returns (mean_recall, per_query).
     """
     rows = []
     for query, relevant_doc_ids in labeled_queries:
-        retrieved = {chunk.doc_id for chunk, _ in pipeline.search(query, top_k=k, **search_kwargs)}
+        retrieved = set()
+        for chunk, _ in pipeline.search(query, top_k=k, **search_kwargs):
+            retrieved.update(pipeline.owners(chunk.chunk_id))
         relevant = set(relevant_doc_ids)
         recall = len(retrieved & relevant) / len(relevant) if relevant else 1.0
         rows.append({"query": query, "recall": recall, "retrieved": sorted(retrieved)})

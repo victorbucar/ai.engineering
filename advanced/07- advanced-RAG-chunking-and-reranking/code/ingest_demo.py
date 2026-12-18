@@ -1,15 +1,19 @@
 """Walks through the production ingestion pipeline in ingest.py.
 
-Run:  python ingest_demo.py
+Run:  python ingest_demo.py                  (offline; a stub writes chunk contexts)
+      python ingest_demo.py --contextualize  (step 13 calls Claude Haiku 5.5; needs
+                                              ANTHROPIC_API_KEY and costs < 1 cent)
 (Uses sentence-transformers/all-MiniLM-L6-v2 for embeddings and token counts.)
 """
+import argparse
 import logging
 import tempfile
+import textwrap
 from pathlib import Path
 
 from ingest import (ChunkingConfig, Document, EmbeddingModelMismatch, HashingEmbedder,
                     IngestionPipeline, SentenceTransformerEmbedder, clean_text,
-                    evaluate_recall_by_doc, html_to_text)
+                    evaluate_recall_by_doc, html_to_text, load_file)
 from reranker import rerank_with_cross_encoder
 from sample_documents import SAMPLE_DOCUMENTS, SOURCE_NAMES
 
@@ -26,6 +30,57 @@ def show_hits(hits):
         print("    (no results)")
     for rank, (chunk, score) in enumerate(hits, 1):
         print(f"    #{rank} [{chunk.doc_id}] {score:.4f} | {chunk.text[:70]}...")
+
+
+DPA_PAGES = [
+    "Acme Data Processing Agreement. This agreement describes how Acme Corp processes personal data on "
+    "behalf of its customers. Acme acts as a processor and the customer acts as the controller. Acme "
+    "processes customer data only on documented instructions from the customer, including transfers "
+    "outside the European Economic Area. Every Acme employee with access to customer data is bound by a "
+    "written confidentiality obligation and completes annual privacy training.",
+    "Sub-processors. Acme uses Amazon Web Services for hosting in us-east-1 and eu-west-1, Stripe for "
+    "payment processing and Zendesk for support tickets. Acme notifies customers at least 30 days before "
+    "adding or replacing a sub-processor, and customers may object in writing during that period. Acme "
+    "remains fully liable for the performance of its sub-processors. Breach notification: Acme notifies "
+    "affected customers without undue delay and in any case within 72 hours after becoming aware of a "
+    "personal data breach, with the nature of the breach, the categories of data involved and the "
+    "measures taken.",
+    "",  # a scanned page: no text layer
+    "Retention and deletion. Customer data is retained for the duration of the subscription. After "
+    "termination Acme deletes or returns all customer data within 30 days, except where retention is "
+    "required by law; backups are overwritten within a further 35 days. Audits: once per year, customers "
+    "may audit Acme's compliance with this agreement, primarily through Acme's SOC 2 Type II report. "
+    "On-site audits require 30 days written notice and take place during business hours.",
+]
+
+
+def build_demo_pdf(path, pages=DPA_PAGES):
+    """4-page PDF: same header and footer on every text page, page 3 left blank (scanned-like)."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    pdf = canvas.Canvas(str(path), pagesize=letter)
+    pdf.setTitle("Acme Data Processing Agreement")
+    for number, text in enumerate(pages, 1):
+        if text:
+            pdf.drawString(72, 750, "ACME CONFIDENTIAL - Data Processing Agreement v3")
+            y = 720
+            for line in textwrap.wrap(text, 95):
+                pdf.drawString(72, y, line)
+                y -= 14
+            pdf.drawString(72, 40, f"Page {number} of {len(pages)}")
+        pdf.showPage()
+    pdf.save()
+
+
+class StubContextualizer:
+    """Offline stand-in for ClaudeContextualizer with the same call signature."""
+
+    def __init__(self):
+        self.usage = {"calls": 0}
+
+    def __call__(self, title, document_text, chunk_text):
+        self.usage["calls"] += 1
+        return f"From '{title}' ({len(document_text.split())} words); stub context #{self.usage['calls']}."
 
 
 def build_corpus():
@@ -69,6 +124,10 @@ def build_corpus():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--contextualize", action="store_true",
+                        help="use Claude Haiku 5.5 for chunk contexts in step 13 (needs ANTHROPIC_API_KEY)")
+    args = parser.parse_args()
     embedder = SentenceTransformerEmbedder()
     # Deliberately small so these short sample docs split into several chunks.
     # For real documents with MiniLM (254-token limit) something like 200 is typical:
@@ -168,3 +227,66 @@ if __name__ == "__main__":
             IngestionPipeline(HashingEmbedder(), config).load(index_path)
         except EmbeddingModelMismatch as e:
             print(f"  load with a different model refused: {e}")
+
+    work_dir = tempfile.TemporaryDirectory()
+    pdf_path = Path(work_dir.name) / "acme-dpa.pdf"
+    build_demo_pdf(pdf_path)
+
+    banner("STEP 11: PDF with pypdf -> page numbers, headers/footers removed, scanned page reported")
+    pdf_doc = load_file(pdf_path, metadata={"doc_type": "contract"})
+    print(f"  title from PDF metadata: {pdf_doc.title!r}, pages: {len(pdf_doc.pages)}")
+    pdf_pipeline = IngestionPipeline(embedder, ChunkingConfig(max_tokens=120, min_tokens=20))
+    print("  " + str(pdf_pipeline.ingest([pdf_doc])).replace("\n", "\n  "))
+    for chunk_id in pdf_pipeline.docs[pdf_doc.doc_id].chunk_ids:
+        chunk = pdf_pipeline.chunks[chunk_id]
+        print(f"    pages {chunk.metadata['page_start']}-{chunk.metadata['page_end']} | {chunk.text[:75]}...")
+    leaked = [c for c in pdf_pipeline.chunks.values() if "CONFIDENTIAL" in c.text or "Page 1 of" in c.text]
+    print(f"  chunks still containing the header/footer: {len(leaked)}")
+    show_hits(pdf_pipeline.search("how fast are customers told about a data breach?", top_k=1))
+
+    banner("STEP 12: Duplicate chunks across documents (one shared copy, union ACL, ref-counted delete)")
+    disclaimer = ("## Legal disclaimer\nThis document is provided for information only and does not create "
+                  "any contractual obligation. Acme Corp is not liable for decisions made on the basis of "
+                  "this document. The governing terms are those of the signed master services agreement.")
+    internal = Document(doc_id="legal/pricing-exceptions", metadata={"doc_type": "policy", "allowed_groups": ["legal"]},
+                        text="# Pricing Exceptions\nDiscounts above 30% need approval from the CFO. Multi-year "
+                             "deals may receive a 10% discount per additional year, capped at 25%.\n\n" + disclaimer)
+    public = Document(doc_id="web/security-whitepaper", metadata={"doc_type": "whitepaper"},
+                      text="# Security Whitepaper\nAcme encrypts customer data with AES-256 at rest and TLS 1.3 in "
+                           "transit. Access to production requires hardware security keys and is logged.\n\n" + disclaimer)
+    dedup = IngestionPipeline(embedder, ChunkingConfig(max_tokens=120, min_tokens=20))
+    print("  " + str(dedup.ingest([internal, public])).split("\n")[1])
+    query = "is Acme liable for decisions based on this document"
+
+    def disclaimer_hits(**kwargs):
+        hits = [(c, s) for c, s in dedup.search(query, top_k=3, **kwargs) if "Legal disclaimer" in c.section]
+        return [f"{c.chunk_id} owners={dedup.owners(c.chunk_id)}" for c, _ in hits] or ["(not visible)"]
+
+    print(f"  stats: {dedup.stats()}")
+    print(f"  anonymous user sees the disclaimer via the public doc: {disclaimer_hits()}")
+    dedup.delete("web/security-whitepaper")
+    print(f"  after deleting the public doc -> anonymous: {disclaimer_hits()}")
+    print(f"                                -> legal group: {disclaimer_hits(user_groups=['legal'])}")
+    dedup.delete("legal/pricing-exceptions")
+    print(f"  after deleting both: {dedup.stats()}")
+
+    banner("STEP 13: Contextual retrieval (contexts for new chunks only, reused after edits)")
+    contextualizer = StubContextualizer()
+    if args.contextualize:
+        from contextualizer import ClaudeContextualizer
+        contextualizer = ClaudeContextualizer()   # claude-haiku-5-5
+    print(f"  contextualizer: {type(contextualizer).__name__}")
+    ctx_pipeline = IngestionPipeline(embedder, ChunkingConfig(max_tokens=120, min_tokens=20),
+                                     contextualizer=contextualizer)
+    print("  " + str(ctx_pipeline.ingest([pdf_doc])).replace("\n", "\n  "))
+    for chunk_id in ctx_pipeline.docs[pdf_doc.doc_id].chunk_ids[:3]:
+        chunk = ctx_pipeline.chunks[chunk_id]
+        print(f"    context: {chunk.context}\n      chunk: {chunk.text[:70]}...")
+    edited_pages = list(DPA_PAGES)
+    edited_pages[3] = edited_pages[3].replace("within 30 days, except", "within 14 days, except")
+    build_demo_pdf(pdf_path, edited_pages)
+    print("  after editing one sentence on page 4 (it sits in the 1-sentence overlap of two chunks,"
+          " so both get a new context; the other chunks reuse theirs):")
+    print("  " + str(ctx_pipeline.ingest([load_file(pdf_path, metadata={"doc_type": "contract"})])).split("\n", 1)[1]
+          .replace("\n", "\n  "))
+    work_dir.cleanup()
